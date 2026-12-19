@@ -1,0 +1,556 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>Arrow Puzzle - Christmas Edition</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#06261a;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent}
+canvas{position:fixed;inset:0;width:100vw;height:100vh;display:block}
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+const cv = document.getElementById('game');
+let ctx = cv.getContext('2d');
+
+const DIRS = [[0,-1],[1,0],[0,1],[-1,0]];
+const RED = '#c62828', GREEN = '#2e7d32', GOLD = '#ffd54f';
+
+let W = 0, H = 0, DPR = 1, G = 6, cs = 40, ox = 0, oy = 0;
+let occ = [], arrows = [], parts = [], flakes = [];
+let scr = 'title';                  // title | play | win | lost
+let endedAt = 0;
+let level = 1, lives = 3, hints = 3, remaining = 0;
+let timeLeft = 60, timeMax = 60;
+let hintId = -1, hintT = 0, flashT = 0, winT = -1, clock = 0, lastT = performance.now();
+let BTN = { x: 0, y: 0, w: 150, h: 46 };
+let START = { x: 0, y: 0, w: 240, h: 64 };
+let bgLayer = null, boardLayer = null;
+
+function rnd(n) { return Math.floor(Math.random() * n); }
+function shuffle(a) {
+  for (let i = a.length - 1; i > 0; i--) { const j = rnd(i + 1); [a[i], a[j]] = [a[j], a[i]]; }
+  return a;
+}
+function rr(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+// ---------- difficulty ----------
+function spec(n) {
+  const g = Math.min(6 + Math.floor((n - 1) / 2), 18);
+  const fill = Math.min(0.6 + n * 0.012, 0.82);
+  const maxLen = Math.min(3 + Math.floor(n / 4), 7);
+  const time = Math.max(45, 90 - n * 2);
+  return { g, fill, maxLen, time };
+}
+
+// ---------- level generation (always solvable) ----------
+function rayClear(head, dir, own) {
+  let r = head[0] + DIRS[dir][0], c = head[1] + DIRS[dir][1];
+  while (r >= 0 && r < G && c >= 0 && c < G) {
+    if (occ[r][c] !== -1 || own.has(r + ',' + c)) return false;
+    r += DIRS[dir][0]; c += DIRS[dir][1];
+  }
+  return true;
+}
+function buildOnce(fill, maxLen) {
+  occ = Array.from({ length: G }, () => Array(G).fill(-1));
+  arrows = [];
+  const target = fill * G * G;
+  let covered = 0, tries = 0;
+  while (covered < target && tries < 20000) {
+    tries++;
+    const len = 2 + rnd(maxLen - 1);
+    const start = [rnd(G), rnd(G)];
+    if (occ[start[0]][start[1]] !== -1) continue;
+    const cells = [start];
+    const own = new Set([start.join(',')]);
+    while (cells.length < len) {
+      const [r, c] = cells[cells.length - 1];
+      const opts = shuffle([0, 1, 2, 3]).filter(d => {
+        const nr = r + DIRS[d][0], nc = c + DIRS[d][1];
+        return nr >= 0 && nr < G && nc >= 0 && nc < G && occ[nr][nc] === -1 && !own.has(nr + ',' + nc);
+      });
+      if (!opts.length) break;
+      const d = opts[0];
+      const nxt = [r + DIRS[d][0], c + DIRS[d][1]];
+      cells.push(nxt);
+      own.add(nxt.join(','));
+    }
+    if (cells.length < 2) continue;
+    const head = cells[cells.length - 1];
+    const dirs = shuffle([0, 1, 2, 3]).filter(d => rayClear(head, d, own));
+    if (!dirs.length) continue;
+    const id = arrows.length;
+    for (const [r, c] of cells) occ[r][c] = id;
+    arrows.push({ id, cells, dir: dirs[0], state: 'on', t: 0, shake: 0, color: id % 2 ? RED : GREEN });
+    covered += cells.length;
+  }
+  return arrows.length;
+}
+function generate(fill, maxLen) {
+  let best = null, bestCount = -1;
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const count = buildOnce(fill, maxLen);
+    if (count > bestCount) { bestCount = count; best = { occ, arrows }; }
+    if (count >= 6) break;
+  }
+  occ = best.occ;
+  arrows = best.arrows;
+}
+
+function isBlocked(a) {
+  const [dr, dc] = DIRS[a.dir];
+  const h = a.cells[a.cells.length - 1];
+  let r = h[0] + dr, c = h[1] + dc;
+  while (r >= 0 && r < G && c >= 0 && c < G) {
+    if (occ[r][c] !== -1) return true;
+    r += dr; c += dc;
+  }
+  return false;
+}
+function headPx(a) {
+  const h = a.cells[a.cells.length - 1];
+  return { x: ox + (h[1] + 0.5) * cs, y: oy + (h[0] + 0.5) * cs };
+}
+
+// ---------- effects ----------
+function burst(x, y, col, n) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * Math.PI * 2, sp = 60 + Math.random() * 220;
+    const life = 0.8 + Math.random() * 0.6;
+    parts.push({ x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 80, life, max: life,
+      rot: Math.random() * 6, vr: (Math.random() - 0.5) * 10, s: 4 + Math.random() * 4,
+      col: [col, GOLD, '#ffffff'][rnd(3)], round: Math.random() < 0.4 });
+  }
+  if (parts.length > 300) parts.splice(0, parts.length - 300);
+}
+
+// ---------- game flow ----------
+function setEnd(s) { scr = s; endedAt = performance.now(); }
+
+function startLevel(n) {
+  level = n;
+  const s = spec(n);
+  G = s.g;
+  generate(s.fill, s.maxLen);
+  remaining = arrows.length;
+  lives = 3; hints = 3;
+  hintId = -1; hintT = 0; winT = -1; flashT = 0;
+  timeMax = s.time; timeLeft = s.time;
+  parts = [];
+  scr = 'play';
+  layout();
+  buildBoard();
+}
+
+function removeArrow(a) {
+  a.state = 'leave';
+  a.t = 0;
+  remaining--;
+  for (const [r, c] of a.cells) occ[r][c] = -1;
+  const h = headPx(a);
+  burst(h.x, h.y, a.color, 14);
+  if (remaining === 0) winT = 1.2;
+}
+
+function useHint() {
+  if (hints <= 0 || scr !== 'play') return;
+  const a = arrows.find(x => x.state === 'on' && !isBlocked(x));
+  if (!a) return;
+  hints--;
+  hintId = a.id;
+  hintT = 2.5;
+}
+
+function onTap(x, y) {
+  if (scr === 'title') {
+    startLevel(1);
+    return;
+  }
+  if (scr === 'win' || scr === 'lost') {
+    if (performance.now() - endedAt < 700) return;
+    if (scr === 'win') startLevel(level + 1);
+    else startLevel(1);
+    return;
+  }
+  if (scr !== 'play' || winT >= 0) return;
+  if (x >= BTN.x && x <= BTN.x + BTN.w && y >= BTN.y && y <= BTN.y + BTN.h) { useHint(); return; }
+
+  const c = Math.floor((x - ox) / cs), r = Math.floor((y - oy) / cs);
+  if (r < 0 || c < 0 || r >= G || c >= G) return;
+  const id = occ[r][c];
+  if (id < 0) return;
+  const a = arrows[id];
+  if (a.state !== 'on') return;
+
+  if (isBlocked(a)) {
+    lives--;
+    a.shake = 0.35;
+    flashT = 0.2;
+    const h = headPx(a);
+    burst(h.x, h.y, '#ff5252', 8);
+    if (navigator.vibrate) navigator.vibrate(40);
+    if (lives <= 0) setEnd('lost');
+  } else {
+    removeArrow(a);
+  }
+}
+
+function update(dt) {
+  clock += dt;
+  for (const f of flakes) {
+    f.y += f.v * dt;
+    f.x += Math.sin(clock + f.s) * 0.3;
+    if (f.y > H + 5) { f.y = -5; f.x = Math.random() * W; }
+  }
+  for (const p of parts) {
+    p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 160 * dt; p.vx *= 0.99;
+    p.rot += p.vr * dt; p.life -= dt;
+  }
+  parts = parts.filter(p => p.life > 0);
+  for (const a of arrows) {
+    if (a.state === 'leave') { a.t += dt * 1.6; if (a.t >= 1) a.state = 'gone'; }
+    if (a.shake > 0) a.shake -= dt;
+  }
+  if (hintT > 0) { hintT -= dt; if (hintT <= 0) hintId = -1; }
+  if (flashT > 0) flashT -= dt;
+
+  if (scr === 'play') {
+    if (winT >= 0) {
+      winT -= dt;
+      if (winT <= 0) { winT = -1; setEnd('win'); }
+    } else {
+      timeLeft -= dt;
+      if (timeLeft <= 0) { timeLeft = 0; setEnd('lost'); }
+    }
+  }
+  if (scr === 'win' && Math.random() < 0.15) {
+    burst(Math.random() * W, Math.random() * H * 0.5, [GOLD, RED, GREEN, '#ffffff'][rnd(4)], 10);
+  }
+}
+
+// ---------- layout & pre-rendered layers ----------
+function layout() {
+  const top = 120, bottom = 110;
+  cs = Math.min((W - 48) / G, (H - top - bottom) / G);
+  ox = (W - G * cs) / 2;
+  oy = top + ((H - top - bottom) - G * cs) / 2;
+  BTN = { x: W / 2 - 75, y: H - 72, w: 150, h: 46 };
+  START = { x: W / 2 - 120, y: H * 0.56, w: 240, h: 64 };
+}
+
+// Background and vignette are drawn ONCE here, not every frame.
+function buildBackground() {
+  bgLayer = document.createElement('canvas');
+  bgLayer.width = Math.round(W * DPR); bgLayer.height = Math.round(H * DPR);
+  const b = bgLayer.getContext('2d');
+  b.setTransform(DPR, 0, 0, DPR, 0, 0);
+  const g = b.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#0c3d2a'); g.addColorStop(1, '#4a1420');
+  b.fillStyle = g; b.fillRect(0, 0, W, H);
+  const cols = ['255,213,79', '255,120,90', '140,225,255', '255,255,255'];
+  for (let i = 0; i < 20; i++) {
+    const x = Math.random() * W, y = Math.random() * H * 0.8, r = 20 + Math.random() * 60;
+    const c = cols[rnd(4)];
+    const rg = b.createRadialGradient(x, y, 0, x, y, r);
+    rg.addColorStop(0, `rgba(${c},0.3)`);
+    rg.addColorStop(1, `rgba(${c},0)`);
+    b.fillStyle = rg;
+    b.beginPath(); b.arc(x, y, r, 0, Math.PI * 2); b.fill();
+  }
+  const vg = b.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.35, W / 2, H / 2, Math.max(W, H) * 0.75);
+  vg.addColorStop(0, 'rgba(0,0,0,0)');
+  vg.addColorStop(1, 'rgba(0,0,0,0.5)');
+  b.fillStyle = vg; b.fillRect(0, 0, W, H);
+}
+
+// The board (cream panel + dots) is drawn once per level, then reused.
+function buildBoard() {
+  boardLayer = document.createElement('canvas');
+  boardLayer.width = Math.round(W * DPR); boardLayer.height = Math.round(H * DPR);
+  const main = ctx;
+  ctx = boardLayer.getContext('2d');
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  const bx = ox - 12, by = oy - 12, bw = G * cs + 24, bh = G * cs + 24;
+  rr(bx, by, bw, bh, 18);
+  ctx.fillStyle = '#fffaf0';
+  ctx.fill();
+  rr(bx, by, bw, bh, 18);
+  ctx.strokeStyle = RED; ctx.lineWidth = 4; ctx.setLineDash([12, 8]); ctx.stroke();
+  ctx.setLineDash([]);
+  for (let r = 0; r < G; r++) {
+    for (let c = 0; c < G; c++) {
+      ctx.beginPath();
+      ctx.fillStyle = (r + c) % 2 ? 'rgba(46,125,50,0.35)' : 'rgba(198,40,40,0.35)';
+      ctx.arc(ox + (c + 0.5) * cs, oy + (r + 0.5) * cs, cs * 0.07, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  ctx = main;
+}
+
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 1.5);   // capped for smooth frame rate
+  W = innerWidth; H = innerHeight;
+  cv.width = Math.round(W * DPR); cv.height = Math.round(H * DPR);
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  layout();
+  buildBackground();
+  if (scr === 'play' || scr === 'win' || scr === 'lost') buildBoard();
+  if (!flakes.length) {
+    flakes = Array.from({ length: 60 }, () => ({
+      x: Math.random() * W, y: Math.random() * H,
+      r: 1 + Math.random() * 2.8, v: 20 + Math.random() * 45, s: Math.random() * 6.28
+    }));
+  }
+}
+let resizeTimer = null;
+addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(resize, 150); });
+
+// ---------- drawing ----------
+function drawArrow(a) {
+  if (a.state === 'gone') return;
+  let dx = 0, dy = 0, alpha = 1;
+  if (a.state === 'leave') {
+    const d = a.t * (G + 3) * cs;
+    dx = DIRS[a.dir][0] * d; dy = DIRS[a.dir][1] * d;
+    alpha = 1 - a.t * 0.6;
+  }
+  if (a.shake > 0) dx += Math.sin(a.shake * 70) * 5 * (a.shake / 0.35);
+
+  const pts = a.cells.map(([r, c]) => ({ x: ox + (c + 0.5) * cs + dx, y: oy + (r + 0.5) * cs + dy }));
+  const hl = a.id === hintId;
+  const col = hl ? '#ffb300' : a.color;
+  const [ddx, ddy] = DIRS[a.dir];
+  const h = pts[pts.length - 1];
+  const px = -ddy, py = ddx;
+  const L = cs * 0.42, B = cs * 0.3;
+
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+
+  // cheap drop shadow: an offset dark stroke (no blur, so it stays fast)
+  ctx.strokeStyle = 'rgba(0,0,0,0.25)';
+  ctx.lineWidth = cs * 0.22;
+  ctx.beginPath();
+  pts.forEach((p, i) => i ? ctx.lineTo(p.x + 2, p.y + 3) : ctx.moveTo(p.x + 2, p.y + 3));
+  ctx.stroke();
+
+  if (hl) {
+    ctx.strokeStyle = GOLD; ctx.lineWidth = cs * 0.3; // hint glow as a solid halo
+    ctx.beginPath();
+    pts.forEach((p, i) => i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y));
+    ctx.stroke();
+  }
+
+  ctx.strokeStyle = col;
+  ctx.lineWidth = cs * 0.2;
+  ctx.beginPath();
+  pts.forEach((p, i) => i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y));
+  ctx.stroke();
+
+  // candy-cane stripes
+  ctx.strokeStyle = 'rgba(255,255,255,0.55)';
+  ctx.lineWidth = cs * 0.05;
+  ctx.setLineDash([cs * 0.18, cs * 0.22]);
+  ctx.beginPath();
+  pts.forEach((p, i) => i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y));
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // shape cue for colour-blind players: green = round tail, red = square tail
+  const t = pts[0];
+  ctx.fillStyle = col;
+  if (a.color === GREEN && !hl) {
+    ctx.beginPath(); ctx.arc(t.x, t.y, cs * 0.14, 0, Math.PI * 2); ctx.fill();
+  } else {
+    ctx.fillRect(t.x - cs * 0.12, t.y - cs * 0.12, cs * 0.24, cs * 0.24);
+  }
+
+  // arrow head
+  ctx.beginPath();
+  ctx.moveTo(h.x + ddx * L, h.y + ddy * L);
+  ctx.lineTo(h.x + px * B, h.y + py * B);
+  ctx.lineTo(h.x - px * B, h.y - py * B);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = 'rgba(255,255,255,0.35)';
+  ctx.beginPath();
+  ctx.moveTo(h.x + ddx * L * 0.8, h.y + ddy * L * 0.8);
+  ctx.lineTo(h.x + px * B * 0.5, h.y + py * B * 0.5);
+  ctx.lineTo(h.x, h.y);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawParts() {
+  for (const p of parts) {
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, Math.min(1, p.life / p.max));
+    ctx.translate(p.x, p.y);
+    ctx.rotate(p.rot);
+    ctx.fillStyle = p.col;
+    if (p.round) { ctx.beginPath(); ctx.arc(0, 0, p.s / 2, 0, Math.PI * 2); ctx.fill(); }
+    else ctx.fillRect(-p.s / 2, -p.s * 0.3, p.s, p.s * 0.6);
+    ctx.restore();
+  }
+}
+
+function drawFlakes() {
+  ctx.fillStyle = 'rgba(255,255,255,0.8)';
+  ctx.beginPath();
+  for (const f of flakes) {
+    ctx.moveTo(f.x + f.r, f.y);
+    ctx.arc(f.x, f.y, f.r, 0, Math.PI * 2);
+  }
+  ctx.fill();
+}
+
+function drawHeart(x, y, s, filled) {
+  ctx.beginPath();
+  ctx.moveTo(x, y + s * 0.35);
+  ctx.bezierCurveTo(x, y, x - s, y, x - s, y + s * 0.35);
+  ctx.bezierCurveTo(x - s, y + s * 0.7, x, y + s * 0.9, x, y + s * 1.2);
+  ctx.bezierCurveTo(x, y + s * 0.9, x + s, y + s * 0.7, x + s, y + s * 0.35);
+  ctx.bezierCurveTo(x + s, y, x, y, x, y + s * 0.35);
+  ctx.closePath();
+  ctx.fillStyle = filled ? '#e53935' : 'rgba(255,255,255,0.25)';
+  ctx.fill();
+}
+
+function drawHUD() {
+  ctx.fillStyle = '#fff';
+  ctx.textAlign = 'left';
+  ctx.font = 'bold 24px Arial';
+  ctx.fillText('Level ' + level, 20, 42);
+  ctx.font = '16px Arial';
+  ctx.fillText('Arrows: ' + remaining, 20, 68);
+  for (let i = 0; i < 3; i++) drawHeart(W - 40 - i * 34, 24, 12, i < lives);
+
+  const bx = 20, by = 90, bw = W - 40, bh = 12;
+  const frac = Math.max(0, timeLeft / timeMax);
+  rr(bx, by, bw, bh, 6);
+  ctx.fillStyle = 'rgba(255,255,255,0.2)'; ctx.fill();
+  rr(bx, by, bw * frac, bh, 6);
+  ctx.fillStyle = frac > 0.35 ? '#66bb6a' : '#ef5350';
+  ctx.fill();
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 14px Arial';
+  ctx.textAlign = 'right';
+  ctx.fillText(Math.ceil(timeLeft) + 's', W - 20, by - 4);
+}
+
+function drawHintBtn() {
+  const b = BTN;
+  rr(b.x, b.y, b.w, b.h, b.h / 2);
+  ctx.fillStyle = hints > 0 ? GREEN : '#78909c';
+  ctx.fill();
+  ctx.fillStyle = '#fff';
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 18px Arial';
+  ctx.fillText('Hint (' + hints + ')', b.x + b.w / 2, b.y + b.h / 2 + 6);
+}
+
+function overlay(t1, t2) {
+  ctx.fillStyle = 'rgba(5,25,18,0.6)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#fffdf5';
+  ctx.font = 'bold ' + Math.round(Math.min(W * 0.085, 42)) + 'px Arial';
+  ctx.fillText(t1, W / 2, H * 0.45);
+  ctx.fillStyle = GOLD;
+  ctx.font = Math.round(Math.min(W * 0.05, 22)) + 'px Arial';
+  ctx.fillText(t2, W / 2, H * 0.52);
+}
+
+// Christmas title screen (replaces the intro video)
+function drawTitle() {
+  ctx.textAlign = 'center';
+  // small decorative tree-star above the title
+  ctx.fillStyle = GOLD;
+  const sx = W / 2, sy = H * 0.2, sr = Math.min(W, H) * 0.05;
+  ctx.beginPath();
+  for (let i = 0; i < 10; i++) {
+    const r = i % 2 ? sr * 0.45 : sr;
+    const a = -Math.PI / 2 + i * Math.PI / 5;
+    ctx.lineTo(sx + Math.cos(a) * r, sy + Math.sin(a) * r);
+  }
+  ctx.closePath(); ctx.fill();
+
+  ctx.fillStyle = '#fffdf5';
+  ctx.font = 'bold ' + Math.round(Math.min(W * 0.11, 58)) + 'px Arial';
+  ctx.fillText('Arrow Puzzle', W / 2, H * 0.36);
+  ctx.fillStyle = GOLD;
+  ctx.font = Math.round(Math.min(W * 0.05, 24)) + 'px Arial';
+  ctx.fillText('Christmas Edition', W / 2, H * 0.36 + 36);
+
+  // start button
+  const s = START;
+  rr(s.x, s.y, s.w, s.h, s.h / 2);
+  ctx.fillStyle = RED; ctx.fill();
+  ctx.fillStyle = '#fffdf5';
+  ctx.font = 'bold 24px Arial';
+  ctx.fillText('Tap to Start', W / 2, s.y + s.h / 2 + 8);
+
+  ctx.fillStyle = 'rgba(255,255,255,0.85)';
+  ctx.font = '15px Arial';
+  ctx.fillText('Tap an arrow whose path to the edge is clear', W / 2, H * 0.8);
+}
+
+function draw() {
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  ctx.drawImage(bgLayer, 0, 0, W, H);
+  if (scr === 'title') {
+    drawFlakes();
+    drawTitle();
+    return;
+  }
+  if (boardLayer) ctx.drawImage(boardLayer, 0, 0, W, H);
+  for (const a of arrows) drawArrow(a);
+  drawParts();
+  drawFlakes();
+  drawHUD();
+  drawHintBtn();
+  if (flashT > 0) {
+    ctx.fillStyle = 'rgba(229,57,53,' + (flashT * 0.7).toFixed(3) + ')';
+    ctx.fillRect(0, 0, W, H);
+  }
+  if (scr === 'win') overlay('Level ' + level + ' complete!', 'Tap for Level ' + (level + 1));
+  if (scr === 'lost') overlay('Game over', 'You reached Level ' + level + '. Tap to play again');
+}
+
+function frame(now) {
+  const dt = Math.min(0.033, (now - lastT) / 1000);
+  lastT = now;
+  update(dt);
+  draw();
+  requestAnimationFrame(frame);
+}
+
+function pointerPos(e) {
+  const r = cv.getBoundingClientRect();
+  return { x: e.clientX - r.left, y: e.clientY - r.top };
+}
+cv.addEventListener('pointerdown', e => {
+  e.preventDefault();
+  const p = pointerPos(e);
+  onTap(p.x, p.y);
+});
+
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
